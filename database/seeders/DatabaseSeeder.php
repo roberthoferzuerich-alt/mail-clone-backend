@@ -2,9 +2,11 @@
 
 namespace Database\Seeders;
 
+use App\Models\Email;
 use App\Models\User;
 use Illuminate\Database\Console\Seeds\WithoutModelEvents;
 use Illuminate\Database\Seeder;
+use Illuminate\Support\Facades\Hash;
 
 class DatabaseSeeder extends Seeder
 {
@@ -15,13 +17,26 @@ class DatabaseSeeder extends Seeder
      */
     public function run(): void
     {
-        // Generiert einen Testnutzer
-        User::factory()->create([
-            'name' => 'Test User',
-            'email' => 'test@example.com',
-        ]);
+        // Testnutzer (idempotent, damit db:seed mehrfach laufen kann)
+        User::firstOrCreate(
+            ['email' => 'test@example.com'],
+            [
+                'name' => 'Test User',
+                'password' => Hash::make('password'),
+            ]
+        );
 
-        // Generiert 15 Test-E-Mails
-        \App\Models\Email::factory(15)->create();
+        User::firstOrCreate(
+            ['email' => 'robert.hofer.zuerich@bluewin.ch'],
+            [
+                'name' => 'Robert Hofer',
+                'password' => Hash::make('password'),
+            ]
+        );
+
+        // Generiert 15 Test-E-Mails, falls noch keine vorhanden sind
+        if (Email::count() === 0) {
+            Email::factory(15)->create();
+        }
     }
 }

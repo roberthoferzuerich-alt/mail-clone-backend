@@ -243,33 +243,37 @@ Route::put('/mail-accounts/{id}', function (Request $request, $id) {
             $client->connect();
 
             $folder = $client->getFolder('INBOX');
-            $messages = $folder->messages()->all()->limit(10)->get();
+            $messages = $folder->messages()->all()->setFetchOrderDesc()->limit(20)->get();
 
             $count = 0;
             foreach($messages as $message) {
-                $subject = $message->getSubject()[0] ?? 'Kein Betreff';
-                $body = $message->getTextBody() ?? '';
-                if (empty(trim($body))) {
-                    $body = $message->getHTMLBody() ?? 'Kein Inhalt';
-                }
-                
-                $from = $message->getFrom()[0]->mail ?? 'unknown@example.com';
-                
-                $exists = \App\Models\Email::where('mail_account_id', $account->id)
-                               ->where('subject', $subject)
-                               ->where('sender', $from)
-                               ->exists();
-                
-                if (!$exists) {
-                    \App\Models\Email::create([
-                        'mail_account_id' => $account->id,
-                        'sender' => $from,
-                        'subject' => $subject,
-                        'body' => $body,
-                        'is_read' => false,
-                        'folder' => 'inbox',
-                    ]);
-                    $count++;
+                try {
+                    $subject = $message->getSubject()[0] ?? 'Kein Betreff';
+                    $body = $message->getTextBody() ?? '';
+                    if (empty(trim($body))) {
+                        $body = $message->getHTMLBody() ?? 'Kein Inhalt';
+                    }
+                    
+                    $from = $message->getFrom()[0]->mail ?? 'unknown@example.com';
+                    
+                    $exists = \App\Models\Email::where('mail_account_id', $account->id)
+                                   ->where('subject', $subject)
+                                   ->where('sender', $from)
+                                   ->exists();
+                    
+                    if (!$exists) {
+                        \App\Models\Email::create([
+                            'mail_account_id' => $account->id,
+                            'sender' => $from,
+                            'subject' => $subject,
+                            'body' => $body,
+                            'is_read' => false,
+                            'folder' => 'inbox',
+                        ]);
+                        $count++;
+                    }
+                } catch (\Exception $msgEx) {
+                    \Log::warning('IMAP single message import skipped: ' . $msgEx->getMessage());
                 }
             }
             
