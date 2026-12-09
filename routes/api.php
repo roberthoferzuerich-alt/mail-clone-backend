@@ -136,7 +136,9 @@ Route::put('/mail-accounts/{id}', function (Request $request, $id) {
                 $path = $file->store('attachments', 'public');
                 $attachmentPaths[] = [
                     'name' => $file->getClientOriginalName(),
-                    'path' => $path
+                    'mime' => $file->getClientMimeType() ?: 'application/octet-stream',
+                    'size' => $file->getSize() ?: 0,
+                    'path' => $path,
                 ];
             }
         }
@@ -218,6 +220,83 @@ Route::put('/mail-accounts/{id}', function (Request $request, $id) {
         return response()->json(['message' => 'Nicht gefunden'], 404);
     });
 
+    // E-Mail-Anhang sicher ausliefern (mit Besitzprüfung)
+    Route::get('/emails/{id}/attachments/{index}', function (Request $request, $id, $index) {
+        if (!ctype_digit((string) $index)) {
+            return response()->json(['message' => 'Ungültiger Anhang-Index'], 400);
+        }
+
+        $email = Email::find($id);
+        if (!$email) {
+            return response()->json(['message' => 'E-Mail nicht gefunden'], 404);
+        }
+
+        // Besitzprüfung auf das Mail-Konto des angemeldeten Users
+        if ($email->mail_account_id !== null) {
+            $ownsAccount = $request->user()
+                ->mailAccounts()
+                ->where('id', $email->mail_account_id)
+                ->exists();
+            if (!$ownsAccount) {
+                return response()->json(['message' => 'Zugriff verweigert'], 403);
+            }
+        }
+
+        $attachments = is_array($email->attachments) ? $email->attachments : [];
+        $idx = (int) $index;
+        if (!isset($attachments[$idx]) || !is_array($attachments[$idx])) {
+            return response()->json(['message' => 'Anhang nicht gefunden'], 404);
+        }
+
+        $attachment = $attachments[$idx];
+        $relativePath = ltrim((string) ($attachment['path'] ?? ''), '/\\');
+        if ($relativePath === '') {
+            return response()->json(['message' => 'Anhang-Pfad fehlt'], 404);
+        }
+
+        $storageRoot = realpath(storage_path('app'));
+        $candidates = [
+            storage_path('app/private/' . $relativePath),
+            storage_path('app/public/' . $relativePath),
+        ];
+
+        $resolvedPath = null;
+        foreach ($candidates as $candidate) {
+            $real = realpath($candidate);
+            if (
+                $real !== false &&
+                $storageRoot !== false &&
+                str_starts_with($real, $storageRoot) &&
+                is_file($real)
+            ) {
+                $resolvedPath = $real;
+                break;
+            }
+        }
+
+        if ($resolvedPath === null) {
+            return response()->json(['message' => 'Anhang-Datei nicht gefunden'], 404);
+        }
+
+        $mime = (string) ($attachment['mime'] ?? '');
+        if ($mime === '') {
+            $mime = mime_content_type($resolvedPath) ?: 'application/octet-stream';
+        }
+
+        $originalName = (string) ($attachment['name'] ?? basename($resolvedPath));
+        $asciiName = preg_replace('/[^A-Za-z0-9._-]/', '_', basename($originalName)) ?: 'attachment';
+        $encodedName = rawurlencode(basename($originalName));
+        $isInline = str_starts_with($mime, 'image/')
+            || $mime === 'application/pdf'
+            || str_starts_with($mime, 'text/');
+        $disposition = $isInline ? 'inline' : 'attachment';
+
+        return response()->file($resolvedPath, [
+            'Content-Type' => $mime,
+            'Content-Disposition' => "{$disposition}; filename=\"{$asciiName}\"; filename*=UTF-8''{$encodedName}",
+        ]);
+    });
+
     // Echte E-Mails über IMAP abrufen
     Route::get('/imap/sync', function (\Illuminate\Http\Request $request) {
         $accountId = $request->query('account_id');
@@ -248,13 +327,26 @@ Route::put('/mail-accounts/{id}', function (Request $request, $id) {
             $count = 0;
             foreach($messages as $message) {
                 try {
-                    $subject = $message->getSubject()[0] ?? 'Kein Betreff';
+                    $rawSubject = (string) ($message->getSubject()[0] ?? 'Kein Betreff');
+                    $subject = function_exists('mb_decode_mimeheader')
+                        ? mb_decode_mimeheader($rawSubject)
+                        : $rawSubject;
                     $body = $message->getTextBody() ?? '';
                     if (empty(trim($body))) {
                         $body = $message->getHTMLBody() ?? 'Kein Inhalt';
                     }
                     
                     $from = $message->getFrom()[0]->mail ?? 'unknown@example.com';
+
+                    $mailDate = now();
+                    try {
+                        $rawDate = $message->getDate()->first();
+                        if ($rawDate) {
+                            $mailDate = \Carbon\Carbon::parse($rawDate);
+                        }
+                    } catch (\Exception $dateEx) {
+                        // Fallback to current timestamp
+                    }
                     
                     $exists = \App\Models\Email::where('mail_account_id', $account->id)
                                    ->where('subject', $subject)
@@ -262,14 +354,65 @@ Route::put('/mail-accounts/{id}', function (Request $request, $id) {
                                    ->exists();
                     
                     if (!$exists) {
-                        \App\Models\Email::create([
+                        $created = \App\Models\Email::create([
                             'mail_account_id' => $account->id,
                             'sender' => $from,
                             'subject' => $subject,
                             'body' => $body,
                             'is_read' => false,
                             'folder' => 'inbox',
+                            'attachments' => [],
                         ]);
+
+                        // IMAP-Anhänge sicher in storage/app/private/attachments/{email_id}/ speichern
+                        $savedAttachments = [];
+                        try {
+                            $imapAttachments = $message->getAttachments();
+                            if ($imapAttachments && $imapAttachments->count() > 0) {
+                                $dir = storage_path("app/private/attachments/{$created->id}");
+                                \Illuminate\Support\Facades\File::ensureDirectoryExists($dir);
+
+                                $attIndex = 0;
+                                foreach ($imapAttachments as $imapAtt) {
+                                    try {
+                                        $rawName = (string) ($imapAtt->getName() ?: "attachment_{$attIndex}");
+                                        $decodedName = function_exists('mb_decode_mimeheader')
+                                            ? mb_decode_mimeheader($rawName)
+                                            : $rawName;
+                                        $displayName = basename(str_replace(['\\', '/'], '_', $decodedName));
+                                        if ($displayName === '' || $displayName === '.' || $displayName === '..') {
+                                            $displayName = "attachment_{$attIndex}";
+                                        }
+
+                                        $safeFileName = $attIndex . '_' . (preg_replace('/[^A-Za-z0-9._-]/', '_', $displayName) ?: 'file');
+                                        $content = $imapAtt->getContent();
+                                        if ($content === null) {
+                                            $attIndex++;
+                                            continue;
+                                        }
+
+                                        file_put_contents($dir . DIRECTORY_SEPARATOR . $safeFileName, $content);
+                                        $mimeType = (string) ($imapAtt->getMimeType() ?: 'application/octet-stream');
+
+                                        $savedAttachments[] = [
+                                            'name' => $displayName,
+                                            'mime' => $mimeType,
+                                            'size' => strlen($content),
+                                            'path' => "attachments/{$created->id}/{$safeFileName}",
+                                        ];
+                                        $attIndex++;
+                                    } catch (\Exception $attEx) {
+                                        \Log::warning('IMAP attachment save skipped: ' . $attEx->getMessage());
+                                    }
+                                }
+                            }
+                        } catch (\Exception $attListEx) {
+                            \Log::warning('IMAP attachments fetch skipped: ' . $attListEx->getMessage());
+                        }
+
+                        $created->attachments = $savedAttachments;
+                        $created->created_at = $mailDate;
+                        $created->save();
                         $count++;
                     }
                 } catch (\Exception $msgEx) {
